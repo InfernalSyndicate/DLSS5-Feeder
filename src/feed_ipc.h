@@ -70,7 +70,23 @@
 #include <cstdint>
 
 #define FEED_IPC_MAGIC   0x35534C44u  // 'DLS5'
-#define FEED_IPC_VERSION 12u
+#define FEED_IPC_VERSION 13u
+
+// Version 13 added the CPU-sync transport (FEED_BUILD_CPU_SYNC / FEED_ACK_CPU_SYNC / FeedSync) for
+// Wine and Proton. Wine cannot import a D3D12 fence created in another process (win32u faults on
+// the import and the game closes, #121), while the shared TEXTURES cross fine. Under CPU sync no
+// fence crosses the process boundary at all: each side keeps its own, and only frame numbers move,
+// through a small named shared-memory block plus a named event:
+//   * game: copy inputs, wait on the CPU until its OWN GPU has finished them, then send
+//     FeedFrameMsg n. The message itself is the "inputs ready" signal.
+//   * host: on FeedFrameMsg n, CPU-signal its local in_fence to n (the inputs are already
+//     complete), then run the unchanged GPU path, which ends in Signal(out_fence, n). A watcher
+//     thread mirrors out_fence's completed value into FeedSync::out_done and sets the event.
+//   * game: where it used to queue a GPU Wait(out_fence, m), it waits on the CPU for
+//     out_done >= m, then records the copy home.
+// Costlier than GPU fences (the game's CPU waits for its own copies once per frame), but it is
+// the one sync primitive that works across processes under Wine. Struct sizes are unchanged;
+// the bump only keeps an old host (which would GPU-wait a fence nobody signals) from pairing.
 
 // Version 12 added FeedBuild::preset: the DLSS render-preset hint (dlss5-feed.cfg `preset`), which
 // the 64-bit add-on has always applied and the host never heard of -- a 32-bit game ran on the
@@ -107,11 +123,13 @@
                                       // may spend a little of its OWN time getting a present slot rather
                                       // than dropping the present (issue #15). An unset bit is the old
                                       // behaviour on both sides, so this needs no FEED_IPC_VERSION bump.
+#define FEED_BUILD_CPU_SYNC      8u   // v13+: no shared fences; sync through FeedSync (see above)
 
 // FeedBuildAck::flags (v6+)
 #define FEED_ACK_SR_ACTIVE       1u   // the feature is DLSS Super Resolution work -> target (sr_quality says which preset)
 #define FEED_ACK_SR_UNAVAILABLE  2u   // SR was asked for, no preset covers the ratio: the build failed on purpose,
                                       // rebuild with target == work (DLAA)
+#define FEED_ACK_CPU_SYNC        4u   // v13+: the host honours FEED_BUILD_CPU_SYNC for this build
 #define FEED_PIPE_FMT    "\\\\.\\pipe\\dlss5-feed.%lu"   // %lu = game PID
 
 // The bytes a version-1 client sends as its hello: magic, version, pid.
@@ -264,3 +282,17 @@ struct FeedFrameMsg     // game -> host, per frame
                                    // game's frame keeps changing after the camera stops".
 
 #pragma pack(pop)
+
+// CPU-sync transport (v13+). The host creates both at session start, named after the game's pid.
+#define FEED_SYNC_FMT       "Local\\DLSS5FeedSync-%lu"
+#define FEED_SYNC_EVENT_FMT "Local\\DLSS5FeedSyncOut-%lu"
+#define FEED_SYNC_MAGIC     0x43593546u   // "F5YC"
+struct alignas(8) FeedSync   // outside pack(1): out_done is touched with interlocked ops, so it must stay aligned
+{
+    uint32_t magic;
+    uint32_t reserved;
+    volatile int64_t out_done;   // highest frame n whose result is complete in the Output slot (host writes).
+                                 // INT64_MAX once the host is gone: every pending wait is released.
+};
+
+

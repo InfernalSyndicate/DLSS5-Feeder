@@ -412,12 +412,15 @@ struct Cfg
                            // which is L (kDefaultPreset; see the 64-bit add-on for why), 5 = E, 6 = F
                            // (legacy CNN), 10 = J, 11 = K, 12 = L, 13 = M. Sent to the host in FeedBuild
                            // (v12), always as a number the host can pass on; changing it rebuilds the feature.
+    int   cpu_sync;        // IPC v13 CPU-sync transport (feed_ipc.h) for the D3D11/D3D10 paths: -1 = auto (on
+                           // under Wine/Proton, where the helper's D3D12 fences cannot be opened in this process
+                           // and the attempt ends the game, #121), 0 = shared fences, 1 = always. Parse-only.
 };
 
 //                                        host_window --v  v-- host_gpu_priority (off)          settle_evals --v  v-- hold_input
 static const uint32_t kDefaultPreset = 12;   // L
 static Cfg g_cfg = { 1, 2, -1, -1, -1, 0, 3, 0, 0, 100, 0, 0.3f, 1, 1.0f, 1.0f, 0, 0, 100, 0, 1, 0, 0, 0, 0,
-                     /* hold_strength */ 0.0f, /* hold_tolerance */ 0.04f, /* d3d10_pipeline */ 1, /* preset */ 0 };
+                     /* hold_strength */ 0.0f, /* hold_tolerance */ 0.04f, /* d3d10_pipeline */ 1, /* preset */ 0, /* cpu_sync */ -1 };
 static int       g_work_resolution_ui = 100;
 static int       g_pending_work_resolution = 0;
 static ULONGLONG g_work_resolution_apply_after = 0;
@@ -624,6 +627,7 @@ static bool CfgReload()   // true when a build-affecting value changed
         else if (_stricmp(key, "cast_anchor")    == 0) next.cast_anchor    = iv < 0 ? 0 : iv > 3 ? 3 : iv;
         else if (_stricmp(key, "host_creates")   == 0) next.host_creates   = iv == 1 ? 1 : 0;
         else if (_stricmp(key, "wine_fence_import") == 0) next.wine_fence_import = iv == 1 ? 1 : 0;
+        else if (_stricmp(key, "cpu_sync")       == 0) next.cpu_sync       = iv < 0 ? -1 : iv > 0 ? 1 : 0;
         else if (_stricmp(key, "settle_evals")   == 0) next.settle_evals   = iv < 0 ? 0 : iv > 8 ? 8 : iv;
         else if (_stricmp(key, "hold_strength")  == 0) next.hold_strength  = val < 0.0f ? 0.0f : val > 1.0f ? 1.0f : val;
         else if (_stricmp(key, "hold_tolerance") == 0) next.hold_tolerance = val < 0.005f ? 0.005f : val > 0.5f ? 0.5f : val;
@@ -1057,6 +1061,108 @@ static void HostConsumeRequest();   // below: act on it, on the render thread, i
 // FeedFail is for a build that went wrong, not for one that has simply not come back yet.
 static bool g_build_pending;
 
+// ---------------------------------------------------------------------------
+// CPU-sync transport (IPC v13, feed_ipc.h). Under Wine the helper's D3D12 fences cannot be
+// opened here, so frame numbers travel through a named shared-memory block instead, and
+// each side waits on its OWN GPU on the CPU. The eight Signal/Wait sites of the D3D11 and
+// D3D10 paths go through FeedSignalIn / FeedWaitOut, which pick the transport.
+// ---------------------------------------------------------------------------
+static bool                  g_cpu_sync;          // this session's build was acked FEED_ACK_CPU_SYNC
+static HANDLE                g_sync_map, g_sync_evt;
+static FeedSync             *g_sync_view;
+static ID3D11Query          *g_sync_query;        // D3D11_QUERY_EVENT on the device behind g.ctx4
+static ID3D11DeviceContext4 *g_sync_query_ctx;    // which context the query belongs to
+
+static bool FeedWantCpuSync()
+{
+    if (g_cfg.cpu_sync >= 0) return g_cfg.cpu_sync == 1;
+    return FeedGlWineVersion() != nullptr;   // auto: on under Wine/Proton only
+}
+
+static bool CpuSyncOpen()
+{
+    if (g_sync_view != nullptr) return true;
+    char name[64];
+    sprintf_s(name, FEED_SYNC_FMT, static_cast<unsigned long>(GetCurrentProcessId()));
+    g_sync_map = OpenFileMappingA(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, name);   // writable: the interlocked read below is a locked write on x86
+    if (g_sync_map == nullptr) { Log("[feed32] cpu sync: no shared block %s (error %lu)", name, GetLastError()); return false; }
+    g_sync_view = static_cast<FeedSync *>(MapViewOfFile(g_sync_map, FILE_MAP_WRITE, 0, 0, sizeof(FeedSync)));
+    sprintf_s(name, FEED_SYNC_EVENT_FMT, static_cast<unsigned long>(GetCurrentProcessId()));
+    g_sync_evt = OpenEventA(SYNCHRONIZE, FALSE, name);
+    if (g_sync_view == nullptr || g_sync_view->magic != FEED_SYNC_MAGIC || g_sync_evt == nullptr)
+    {
+        Log("[feed32] cpu sync: shared block unusable (view=%p evt=%p)", static_cast<void *>(g_sync_view), g_sync_evt);
+        return false;
+    }
+    return true;
+}
+
+static void CpuSyncClose()
+{
+    SafeRelease(g_sync_query);
+    g_sync_query_ctx = nullptr;
+    if (g_sync_view != nullptr) { UnmapViewOfFile(g_sync_view); g_sync_view = nullptr; }
+    if (g_sync_map  != nullptr) { CloseHandle(g_sync_map);  g_sync_map  = nullptr; }
+    if (g_sync_evt  != nullptr) { CloseHandle(g_sync_evt);  g_sync_evt  = nullptr; }
+    g_cpu_sync = false;
+}
+
+// "Inputs for frame n are ready": GPU mode queues Signal(in_fence, n). CPU mode makes sure this
+// context's work so far has actually FINISHED on the GPU -- the host reads the shared textures
+// as soon as the frame message lands, with no fence to order it.
+static void FeedSignalIn(UINT64 n)
+{
+    if (!g_cpu_sync) { g.ctx4->Signal(g.fence_in, n); return; }
+    if (g_sync_query == nullptr || g_sync_query_ctx != g.ctx4)
+    {
+        SafeRelease(g_sync_query);
+        ID3D11Device *dev = nullptr;
+        g.ctx4->GetDevice(&dev);
+        D3D11_QUERY_DESC qd = { D3D11_QUERY_EVENT, 0 };
+        if (dev != nullptr) { dev->CreateQuery(&qd, &g_sync_query); dev->Release(); }
+        g_sync_query_ctx = g.ctx4;
+        if (g_sync_query == nullptr) { Log("[feed32] cpu sync: event query creation failed; falling back to a flush"); }
+    }
+    if (g_sync_query == nullptr) { g.ctx4->Flush(); return; }
+    g.ctx4->End(g_sync_query);
+    const ULONGLONG deadline = GetTickCount64() + 2000;
+    HRESULT hr;
+    while ((hr = g.ctx4->GetData(g_sync_query, nullptr, 0, 0)) == S_FALSE)
+    {
+        if (GetTickCount64() > deadline) { Log("[feed32] cpu sync: frame %llu inputs not finished after 2 s", static_cast<unsigned long long>(n)); break; }
+        SwitchToThread();
+    }
+}
+
+// "Wait for the host's result of frame m" before the copy home. GPU mode queues Wait(out_fence, m)
+// (FeedWaitOut below). CPU mode blocks here until the host's watcher has published m, with a deadline so a wedged host
+// costs a stale frame, never a hung game.
+static void CpuSyncWaitOut(UINT64 m)
+{
+    if (g_sync_view == nullptr) return;
+    const ULONGLONG deadline = GetTickCount64() + 1000;
+    // A 32-bit process reads a 64-bit value in two halves; the interlocked read cannot tear.
+    while (static_cast<UINT64>(InterlockedCompareExchange64(&g_sync_view->out_done, 0, 0)) < m)
+    {
+        if (g.hproc != nullptr && WaitForSingleObject(g.hproc, 0) != WAIT_TIMEOUT) return;   // host gone
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadline)
+        {
+            static unsigned said = 0;
+            if (said++ < 5) Log("[feed32] cpu sync: frame %llu not finished by the host after 1 s; showing what is there",
+                                static_cast<unsigned long long>(m));
+            return;
+        }
+        WaitForSingleObject(g_sync_evt, static_cast<DWORD>(deadline - now < 50 ? deadline - now : 50));
+    }
+}
+
+static void FeedWaitOut(UINT64 m)
+{
+    if (!g_cpu_sync) { g.ctx4->Wait(g.fence_out, m); return; }
+    CpuSyncWaitOut(m);
+}
+
 static void HostDrain()
 {
     // A GPU-side Wait(fence_out, wait_n) is queued on the immediate context every frame
@@ -1068,6 +1174,7 @@ static void HostDrain()
     // has been signalled. The host also catch-up-signals fence_out on its way out,
     // so with both sides healthy this resolves in milliseconds.
     if (!g.fence_wait_queued) return;
+    if (g_cpu_sync) { g.fence_wait_queued = false; return; }   // v13: no GPU-side wait was ever queued
     if (g.is_vulkan)
     {
         // The imported timeline semaphore IS the host's D3D12 fence, so it can be both
@@ -1185,6 +1292,7 @@ static void HostClose()
     // reopen from the new host's BuildAck instead of waiting on dead fences forever.
     SafeRelease(g.fence_in);
     SafeRelease(g.fence_out);
+    CpuSyncClose();   // v13: the block belongs to that host too
     if (g.gl.ok && g.gl.wglGetCurrentContext() == g.gl_ctx && g.gl_ctx != nullptr)
     {
         if (g.gl_sem_in  != 0) { g.gl.DeleteSemaphoresEXT(1, &g.gl_sem_in);  g.gl_sem_in  = 0; }
@@ -3822,6 +3930,7 @@ static bool BuildShared(UINT w, UINT h, UINT backbuffer_w, UINT backbuffer_h, DX
     b.preset         = g_cfg.preset > 0 ? static_cast<uint32_t>(g_cfg.preset) : kDefaultPreset;
     if (want_sr) { b.target_width = g.output_width; b.target_height = g.output_height; }
     if (g_cfg.async_home) b.client_flags |= FEED_BUILD_ASYNC_HOME;
+    if (FeedWantCpuSync()) b.client_flags |= FEED_BUILD_CPU_SYNC;   // v13: no fence crosses under Wine
     if (g.host_creates)
         b.client_flags |= FEED_BUILD_HOST_CREATES | (g.no_uav ? FEED_BUILD_OUTPUT_NO_UAV : 0);
     else
@@ -4011,7 +4120,21 @@ static bool BuildShared(UINT w, UINT h, UINT backbuffer_w, UINT backbuffer_h, DX
             Log("[feed32] fsr1 intermediate (%ux%u fmt=%u) failed; work_upscale=1 falls back to bilinear", backbuffer_w, backbuffer_h, g.output_fmt);
     }
 
-    if (g.fence_in == nullptr || g.fence_out == nullptr)
+    if (FeedWantCpuSync())
+    {
+        if ((ack.flags & FEED_ACK_CPU_SYNC) == 0 || !CpuSyncOpen())
+        {
+            CpuSyncClose();
+            ReleaseShared();
+            FeedDisable("CPU sync was needed (Wine/Proton cannot open the helper's D3D12 fences, #121) but the "
+                        "helper did not provide it -- is host64 from the same build? See dlss5-feed.log. "
+                        "The game renders normally.");
+            return false;
+        }
+        if (!g_cpu_sync) Log("[feed32] sync: CPU transport (IPC v13) -- the helper's fences are not opened here");
+        g_cpu_sync = true;
+    }
+    else if (g.fence_in == nullptr || g.fence_out == nullptr)
     {
         ID3D11Device5 *dev5 = nullptr;
         if (FAILED(g.dev->QueryInterface(__uuidof(ID3D11Device5), reinterpret_cast<void **>(&dev5))) || dev5 == nullptr)
@@ -4094,6 +4217,7 @@ static bool BuildSharedGl(UINT w, UINT h, DXGI_FORMAT bb_fmt, uint64_t rtv_handl
     b.mv_scale_y     = g_cfg.mv_scale_y;
     b.preset         = g_cfg.preset > 0 ? static_cast<uint32_t>(g_cfg.preset) : kDefaultPreset;
     if (g_cfg.async_home) b.client_flags |= FEED_BUILD_ASYNC_HOME;
+    if (FeedWantCpuSync()) b.client_flags |= FEED_BUILD_CPU_SYNC;   // v13: no fence crosses under Wine
     // b.tex stays zero: on this path the host creates, and answers with its handles.
 
     if (!HostBuildSubmit(b)) { g_build_pending = false; FeedFail("could not hand the build to the host"); return false; }
@@ -4131,8 +4255,24 @@ static bool BuildSharedGl(UINT w, UINT h, DXGI_FORMAT bb_fmt, uint64_t rtv_handl
         g.output_fmt = static_cast<DXGI_FORMAT>(ack.output_fmt);
     }
 
-    // The fences are per session, not per build: import them once.
-    if (g.gl_sem_in == 0 || g.gl_sem_out == 0)
+    // The fences are per session, not per build: import them once. Under CPU sync (Wine/Proton,
+    // IPC v13) they are not imported at all -- the GL driver there cannot take a D3D12 fence --
+    // and whether the feed works then rests on the texture imports just below.
+    if (FeedWantCpuSync())
+    {
+        if ((ack.flags & FEED_ACK_CPU_SYNC) == 0 || !CpuSyncOpen())
+        {
+            CpuSyncClose();
+            ReleaseShared();
+            FeedDisable("CPU sync was needed (Wine/Proton cannot import the helper's D3D12 fences into OpenGL, #121) "
+                        "but the helper did not provide it -- is host64 from the same build? See dlss5-feed.log. "
+                        "The game renders normally.");
+            return false;
+        }
+        if (!g_cpu_sync) Log("[feed32] sync: CPU transport (IPC v13, OpenGL) -- the helper's fences are not imported here");
+        g_cpu_sync = true;
+    }
+    else if (g.gl_sem_in == 0 || g.gl_sem_out == 0)
     {
         g.fence_in_handle  = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(ack.fence_in));
         g.fence_out_handle = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(ack.fence_out));
@@ -4202,6 +4342,15 @@ static bool BuildSharedGl(UINT w, UINT h, DXGI_FORMAT bb_fmt, uint64_t rtv_handl
                     i, w, h, f, static_cast<unsigned long long>(ack.tex_size[i]), g.gl.import_stage, g.gl.import_err);
             ReleaseShared();
             return false;
+        }
+    }
+    {
+        static GLenum said_type = 0;
+        if (g.gl.import_handle_type != said_type)
+        {
+            said_type = g.gl.import_handle_type;
+            Log("[feed32] all %d shared textures imported into OpenGL (memory handle type 0x%04X%s)", FEED_SLOTS, said_type,
+                said_type == GL_HANDLE_TYPE_D3D12_RESOURCE_EXT ? ", D3D12_RESOURCE" : ", a Wine/Proton fallback type");
         }
     }
 
@@ -4850,9 +4999,14 @@ static void FeedFrameGl(reshade::api::effect_runtime *rt, reshade::api::resource
             {
                 Breadcrumb("waiting for the previous result (OpenGL)");
                 const GLuint outputs[1] = { g.gl_tex[FEED_OUTPUT] };
-                FeedGlWait(&g.gl, g.gl_sem_out, g.sent_n, outputs, 1);   // server-side; no CPU stall
-                g.fence_wait_queued = true;
-                g.wait_n            = g.sent_n;
+                if (g_cpu_sync)
+                    CpuSyncWaitOut(g.sent_n);
+                else
+                {
+                    FeedGlWait(&g.gl, g.gl_sem_out, g.sent_n, outputs, 1);   // server-side; no CPU stall
+                    g.fence_wait_queued = true;
+                    g.wait_n            = g.sent_n;
+                }
             }
 
             Breadcrumb("copying inputs (OpenGL)");
@@ -4886,7 +5040,16 @@ static void FeedFrameGl(reshade::api::effect_runtime *rt, reshade::api::resource
                 // write is ordered against the blit above.
                 const GLuint inputs[4] = { g.gl_tex[FEED_COLOR], g.gl_tex[FEED_DEPTH], g.gl_tex[FEED_MV],
                                            g.gl_tex[FEED_OUTPUT] };
-                FeedGlSignal(&g.gl, g.gl_sem_in, n, inputs, async_home ? 4 : 3);   // includes the glFlush the host's wait needs
+                if (g_cpu_sync)
+                {
+                    // No fence to order the host behind our copies: finish them on the GPU first.
+                    // The frame message below is then the "inputs ready" signal.
+                    static bool said_slow = false;
+                    if (!FeedGlWaitIdle(&g.gl, 2000) && !said_slow)
+                    { said_slow = true; Log("[feed32] cpu sync: the GL input copies had not finished after 2 s"); }
+                }
+                else
+                    FeedGlSignal(&g.gl, g.gl_sem_in, n, inputs, async_home ? 4 : 3);   // includes the glFlush the host's wait needs
             }
 
             const FeedFrameMsg fm = { n, static_cast<uint32_t>(reset), 0.0f, 0.0f,
@@ -4911,9 +5074,14 @@ static void FeedFrameGl(reshade::api::effect_runtime *rt, reshade::api::resource
             {
                 Breadcrumb("waiting for the host's result (OpenGL)");
                 const GLuint outputs[1] = { g.gl_tex[FEED_OUTPUT] };
-                FeedGlWait(&g.gl, g.gl_sem_out, n, outputs, 1);   // server-side; the host CPU-signals on failure
-                g.fence_wait_queued = true;                       // HostDrain must resolve this before any close
-                g.wait_n            = n;
+                if (g_cpu_sync)
+                    CpuSyncWaitOut(n);
+                else
+                {
+                    FeedGlWait(&g.gl, g.gl_sem_out, n, outputs, 1);   // server-side; the host CPU-signals on failure
+                    g.fence_wait_queued = true;                       // HostDrain must resolve this before any close
+                    g.wait_n            = n;
+                }
                 g.sent_n            = n;
                 FeedGlBlit(&g.gl, g.gl_fbo_read, g.gl_fbo_draw,
                            g.gl_tex[FEED_OUTPUT], true, bb_res.handle, false, w, h);
@@ -5376,7 +5544,7 @@ static void FeedHandoff10Pipelined(ID3D10Resource *color_res, ID3D10Resource *mv
         const int reset = (g.need_reset || g_cfg.reset_every) ? 1 : 0;
         g.need_reset = false;
 
-        g.ctx4->Signal(g.fence_in, n);
+        FeedSignalIn(n);
         ctx->Flush();
 
         const FeedFrameMsg fm = { n, static_cast<uint32_t>(reset),
@@ -5391,7 +5559,7 @@ static void FeedHandoff10Pipelined(ID3D10Resource *color_res, ID3D10Resource *mv
         // 4. The host's answer, drawn into Out[cur] -- queued on the relay behind the
         // host's fence, and nobody waits for it this frame.
         Breadcrumb("queueing the host's result");
-        g.ctx4->Wait(g.fence_out, n);
+        FeedWaitOut(n);
         g.fence_wait_queued = true;
         g.wait_n            = n;
         g.sent_n            = n;
@@ -5529,7 +5697,7 @@ static void FeedFrame10(reshade::api::effect_runtime *rt, reshade::api::resource
             if (async_home && g.sent_n != 0)
             {
                 Breadcrumb("waiting for the previous result");
-                g.ctx4->Wait(g.fence_out, g.sent_n);
+                FeedWaitOut(g.sent_n);
                 g.fence_wait_queued = true;
                 g.wait_n            = g.sent_n;
             }
@@ -5583,7 +5751,7 @@ static void FeedFrame10(reshade::api::effect_runtime *rt, reshade::api::resource
             bool home_ok = true;
             if (carried) home_ok = BlitHome10(color_res);
 
-            g.ctx4->Signal(g.fence_in, n);
+            FeedSignalIn(n);
             ctx->Flush();
 
             const FeedFrameMsg fm = { n, static_cast<uint32_t>(reset),
@@ -5612,7 +5780,7 @@ static void FeedFrame10(reshade::api::effect_runtime *rt, reshade::api::resource
             else
             {
                 Breadcrumb("waiting for the host's result");
-                g.ctx4->Wait(g.fence_out, n);
+                FeedWaitOut(n);
                 g.fence_wait_queued = true;
                 g.wait_n            = n;
                 g.sent_n            = n;
@@ -5758,7 +5926,7 @@ static void FeedFrameDispatch(reshade::api::effect_runtime *rt, reshade::api::co
             if (async_home && g.sent_n != 0)
             {
                 Breadcrumb("waiting for the previous result");
-                g.ctx4->Wait(g.fence_out, g.sent_n);   // GPU-side; the host CPU-signals on failure
+                FeedWaitOut(g.sent_n);   // GPU-side; the host CPU-signals on failure
                 g.fence_wait_queued = true;
                 g.wait_n            = g.sent_n;
             }
@@ -5795,7 +5963,7 @@ static void FeedFrameDispatch(reshade::api::effect_runtime *rt, reshade::api::co
             const bool carried = async_home && g.out_valid;
             if (carried) BlitOutputToBackbuffer(ctx, rtv11);
 
-            g.ctx4->Signal(g.fence_in, n);
+            FeedSignalIn(n);
             ctx->Flush();
 
             // Jitter sign: the shift was applied to the sampling grid, so a sample sits at
@@ -5824,7 +5992,7 @@ static void FeedFrameDispatch(reshade::api::effect_runtime *rt, reshade::api::co
             else
             {
                 Breadcrumb("waiting for the host's result");
-                g.ctx4->Wait(g.fence_out, n);       // GPU-side; the host CPU-signals on failure
+                FeedWaitOut(n);       // GPU-side; the host CPU-signals on failure
                 g.fence_wait_queued = true;         // HostDrain must resolve this before any close
                 g.wait_n            = n;
                 g.sent_n            = n;

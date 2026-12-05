@@ -70,6 +70,68 @@ static void StatsSample(double gpu_ms)
     g_stats_n = 0;
 }
 
+// CPU-sync transport (IPC v13, feed_ipc.h): under Wine no fence can cross into the game, so
+// out_fence's progress is mirrored into a named shared-memory block and the game waits on that.
+// Created for every session (it is a few bytes); used only when a build asks for CPU sync.
+static FeedSync      *g_sync = nullptr;
+static HANDLE         g_sync_evt = nullptr;
+static HANDLE         g_sync_thread = nullptr;
+static volatile LONG  g_sync_stop = 0;
+static ID3D12Fence   *g_sync_fence = nullptr;   // h.fence_out, borrowed for the watcher's lifetime
+static bool           g_cpu_sync = false;       // the current build asked for it (FEED_BUILD_CPU_SYNC)
+static void SyncOpen(DWORD game_pid)
+{
+    char name[64];
+    sprintf_s(name, FEED_SYNC_FMT, static_cast<unsigned long>(game_pid));
+    HANDLE m = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(FeedSync), name);
+    if (m == nullptr) return;
+    g_sync = static_cast<FeedSync *>(MapViewOfFile(m, FILE_MAP_WRITE, 0, 0, sizeof(FeedSync)));
+    if (g_sync == nullptr) return;
+    g_sync->out_done = 0;
+    g_sync->magic    = FEED_SYNC_MAGIC;
+    sprintf_s(name, FEED_SYNC_EVENT_FMT, static_cast<unsigned long>(game_pid));
+    g_sync_evt = CreateEventA(nullptr, FALSE, FALSE, name);   // auto-reset; the game re-checks out_done anyway
+}
+static void SyncPublish(UINT64 v)
+{
+    if (g_sync == nullptr) return;
+    const LONG64 pub = v >= static_cast<UINT64>(INT64_MAX) ? INT64_MAX : static_cast<LONG64>(v);
+    InterlockedExchange64(&g_sync->out_done, pub);
+    if (g_sync_evt != nullptr) SetEvent(g_sync_evt);
+}
+static DWORD WINAPI SyncWatch(void *)
+{
+    HANDLE local = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    UINT64 published = 0;
+    while (InterlockedCompareExchange(&g_sync_stop, 0, 0) == 0)
+    {
+        const UINT64 v = g_sync_fence->GetCompletedValue();
+        if (v != published) { published = v; SyncPublish(v); }
+        if (v == UINT64_MAX || local == nullptr) { Sleep(20); continue; }   // final, or a dead device
+        g_sync_fence->SetEventOnCompletion(v + 1, local);
+        WaitForSingleObject(local, 50);
+    }
+    if (local != nullptr) CloseHandle(local);
+    return 0;
+}
+static void SyncStart(ID3D12Fence *out)
+{
+    if (g_sync == nullptr || out == nullptr || g_sync_thread != nullptr) return;
+    g_sync_fence  = out;
+    g_sync_thread = CreateThread(nullptr, 0, SyncWatch, nullptr, 0, nullptr);
+}
+static void SyncStop()
+{
+    if (g_sync_thread != nullptr)
+    {
+        InterlockedExchange(&g_sync_stop, 1);
+        WaitForSingleObject(g_sync_thread, 1000);
+        CloseHandle(g_sync_thread);
+        g_sync_thread = nullptr;
+    }
+    SyncPublish(UINT64_MAX);   // release anything the game still waits for
+}
+
 #ifndef FEED_BUILD_ID
 #define FEED_BUILD_ID "unknown"
 #endif
@@ -1727,10 +1789,21 @@ static LRESULT CALLBACK WndProc(HWND w, UINT m, WPARAM wp, LPARAM lp)
 
 static ID3D12Resource             *g_banner;
 static IDXGISwapChain3            *g_swap3;
-static ID3D12CommandAllocator     *g_pump_alloc;
-static ID3D12GraphicsCommandList  *g_pump_list;
 static ID3D12Fence                *g_pump_fence;
 static UINT64                      g_pump_val;
+// The banner copy has one allocator/list per back buffer. Upstream's single pair can only be reused
+// once its LAST submission has retired, and that submission's fence signal sits behind the present
+// that follows it. DWM retires that within a frame; under Wine/Proton the present waits on the
+// X/Wayland compositor, so the pair was almost never free, the copy was skipped, and the back
+// buffer kept what was drawn into it three presents earlier -- ReShade's overlay and software
+// cursor included (the smear of cursors and stale panels). A per-buffer pair only depends on the
+// copy recorded the last time THIS buffer came round.
+static const UINT                  kPumpRing = 3;   // == the swapchain's BufferCount
+static ID3D12CommandAllocator     *g_pump_alloc[kPumpRing];
+static ID3D12GraphicsCommandList  *g_pump_list[kPumpRing];
+static UINT64                      g_pump_slot_val[kPumpRing];   // g_pump_fence value of each slot's last copy
+static const DWORD                 kBannerWaitMs = 2;   // most a busy slot may hold up the serve loop
+static unsigned long long          g_banner_skipped, g_banner_waited;
 // A second allocator/list pair for the panel copy after Present: the banner pair is still
 // in flight on the GPU at that point, and neither copy may wait for the other.
 static ID3D12CommandAllocator     *g_panel_alloc;
@@ -1882,13 +1955,22 @@ static void InitBanner()
     staging->Release();
 
     // 3. A tiny allocator/list/fence pair on the pump queue for the per-frame copy.
-    h.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator),
-                                  reinterpret_cast<void **>(&g_pump_alloc));
-    if (g_pump_alloc != nullptr)
-        h.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_pump_alloc, nullptr,
-                                 __uuidof(ID3D12GraphicsCommandList), reinterpret_cast<void **>(&g_pump_list));
-    if (g_pump_list != nullptr) { g_pump_list->SetName(L"dlss5-feed-host banner list"); g_pump_list->Close(); }
-    h.dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void **>(&g_pump_fence));
+    for (UINT i = 0; i < kPumpRing; ++i)
+    {
+        if (g_pump_alloc[i] != nullptr) continue;   // created once; a resize keeps them
+        h.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator),
+                                      reinterpret_cast<void **>(&g_pump_alloc[i]));
+        if (g_pump_alloc[i] != nullptr &&
+            SUCCEEDED(h.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_pump_alloc[i], nullptr,
+                                               __uuidof(ID3D12GraphicsCommandList),
+                                               reinterpret_cast<void **>(&g_pump_list[i]))))
+        {
+            g_pump_list[i]->SetName(L"dlss5-feed-host banner list");
+            g_pump_list[i]->Close();
+        }
+    }
+    if (g_pump_fence == nullptr)
+        h.dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void **>(&g_pump_fence));
     h.swap->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void **>(&g_swap3));
     Log("[host] banner ready");
 
@@ -2202,16 +2284,31 @@ static bool PumpPresent(bool force = false)
     if (force) ++g_present_forced;   // counted here so "skipped of forced" is always consistent
 
     // Paint the banner into the backbuffer (ReShade's overlay composites on top at Present).
-    if (g_banner != nullptr && g_pump_list != nullptr && g_swap3 != nullptr)
+    if (g_banner != nullptr && g_pump_fence != nullptr && g_swap3 != nullptr)
     {
+        const UINT index = g_swap3->GetCurrentBackBufferIndex();
+        const UINT slot  = index % kPumpRing;
+        ID3D12CommandAllocator    *alloc = g_pump_alloc[slot];
+        ID3D12GraphicsCommandList *list  = g_pump_list[slot];
         ID3D12Resource *bb = nullptr;
-        if (SUCCEEDED(g_swap3->GetBuffer(g_swap3->GetCurrentBackBufferIndex(), __uuidof(ID3D12Resource),
-                                         reinterpret_cast<void **>(&bb))) && bb != nullptr)
+        if (alloc != nullptr && list != nullptr &&
+            SUCCEEDED(g_swap3->GetBuffer(index, __uuidof(ID3D12Resource), reinterpret_cast<void **>(&bb))) && bb != nullptr)
         {
-            // Resetting an allocator the GPU is still reading is the hazard the old
-            // blocking wait guarded against; skip this tick rather than wait for it.
-            if (g_pump_fence->GetCompletedValue() >= g_pump_val &&
-                SUCCEEDED(g_pump_alloc->Reset()) && SUCCEEDED(g_pump_list->Reset(g_pump_alloc, nullptr)))
+            // Resetting an allocator the GPU is still reading is the hazard. This slot's last copy
+            // is three presents old, so it has normally retired; if not, give it kBannerWaitMs and
+            // otherwise skip the paint -- never a long wait, this runs between two evaluates.
+            bool slot_free = g_pump_fence->GetCompletedValue() >= g_pump_slot_val[slot];
+            if (!slot_free)
+            {
+                ++g_banner_waited;
+                slot_free = WaitFenceValue(g_pump_fence, g_pump_slot_val[slot], kBannerWaitMs);
+                if (!slot_free) ++g_banner_skipped;
+                if ((g_banner_waited % 600) == 1)
+                    Log("[host] banner paint: back buffer %u's previous copy was still running %llu time(s) "
+                        "(up to %lu ms each), %llu paint(s) skipped", slot, g_banner_waited,
+                        static_cast<unsigned long>(kBannerWaitMs), g_banner_skipped);
+            }
+            if (slot_free && SUCCEEDED(alloc->Reset()) && SUCCEEDED(list->Reset(alloc, nullptr)))
             {
                 D3D12_RESOURCE_BARRIER b = {};
                 b.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -2219,18 +2316,19 @@ static bool PumpPresent(bool force = false)
                 b.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
                 b.Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_DEST;
                 b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                g_pump_list->ResourceBarrier(1, &b);
-                g_pump_list->CopyResource(bb, g_banner);
+                list->ResourceBarrier(1, &b);
+                list->CopyResource(bb, g_banner);
                 b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
                 b.Transition.StateAfter  = D3D12_RESOURCE_STATE_PRESENT;
-                g_pump_list->ResourceBarrier(1, &b);
-                g_pump_list->Close();
-                ID3D12CommandList *lists[] = { g_pump_list };
+                list->ResourceBarrier(1, &b);
+                list->Close();
+                ID3D12CommandList *lists[] = { list };
                 h.pump_queue->ExecuteCommandLists(1, lists);
                 h.pump_queue->Signal(g_pump_fence, ++g_pump_val);
+                g_pump_slot_val[slot] = g_pump_val;
             }
-            bb->Release();
         }
+        if (bb != nullptr) bb->Release();
     }
     const HRESULT hr = h.swap->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
     if (FAILED(hr))
@@ -2421,6 +2519,7 @@ static bool InitDisguise()
     wc.lpfnWndProc   = WndProc;
     wc.hInstance     = GetModuleHandleW(nullptr);
     wc.lpszClassName = L"dlss5feedhost";
+    wc.hIcon         = LoadIconW(wc.hInstance, MAKEINTRESOURCEW(1));   // DLSS 5 Deploy's icon (dlss5-feed-host64.rc)
     RegisterClassW(&wc);
 
     // g_win_w/h were fitted to the work area in PrepareHostOverlay; size the OUTER window so
@@ -2450,6 +2549,14 @@ static bool InitDisguise()
                              WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
                              frame.right - frame.left, frame.bottom - frame.top,
                              nullptr, nullptr, wc.hInstance, nullptr);
+    if (h.hwnd != nullptr && wc.hIcon != nullptr)
+    {
+        // The class icon covers the taskbar; Wine maps these two to _NET_WM_ICON as well.
+        SendMessageW(h.hwnd, WM_SETICON, ICON_BIG,   reinterpret_cast<LPARAM>(wc.hIcon));
+        HICON small_icon = static_cast<HICON>(LoadImageW(wc.hInstance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                                         GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
+        SendMessageW(h.hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(small_icon != nullptr ? small_icon : wc.hIcon));
+    }
     Log("[host] window: %dx%d client (tall and narrow, fit to the work area height)%s", g_win_w, g_win_h,
         g_behind ? ", behind the game (tool window, no taskbar button)" : "");
     if (h.hwnd == nullptr) { Log("[host] window creation failed"); return false; }
@@ -3353,6 +3460,7 @@ static bool WriteFull(HANDLE pipe, const void *buf, DWORD len)
 static int Serve(DWORD game_pid)
 {
     StatsOpen(game_pid);
+    SyncOpen(game_pid);
     char name[128];
     sprintf_s(name, FEED_PIPE_FMT, static_cast<unsigned long>(game_pid));
     // The IN buffer (game -> host) is the client's run-ahead reservoir, and it is the
@@ -3457,6 +3565,7 @@ static int Serve(DWORD game_pid)
         FAILED(h.dev->CreateSharedHandle(h.fence_in, nullptr, GENERIC_ALL, nullptr, &hin)) ||
         FAILED(h.dev->CreateSharedHandle(h.fence_out, nullptr, GENERIC_ALL, nullptr, &hout)))
     { Log("[host] shared fence creation failed"); return 1; }
+    SyncStart(h.fence_out);   // mirrors out_fence for a CPU-sync client (v13); idle otherwise
 
     // These two are the whole synchronisation contract. Ignoring the result meant a failure
     // (a process handle without PROCESS_DUP_HANDLE, say) still sent the game an ack saying
@@ -3574,6 +3683,15 @@ static int Serve(DWORD game_pid)
             // present the per-evaluate call could not make becomes a debt or a drop (#15).
             const bool was_async = h.async_home;
             h.async_home = (b.client_flags & FEED_BUILD_ASYNC_HOME) != 0;
+            {
+                const bool was_cpu = g_cpu_sync;
+                g_cpu_sync = (b.client_flags & FEED_BUILD_CPU_SYNC) != 0 && g_sync != nullptr && g_sync_thread != nullptr;
+                if (g_cpu_sync != was_cpu || ((b.client_flags & FEED_BUILD_CPU_SYNC) != 0 && !g_cpu_sync))
+                    Log("[host] sync: %s", g_cpu_sync ? "CPU (no fence crosses into the game: Wine/Proton transport, IPC v13)"
+                        : (b.client_flags & FEED_BUILD_CPU_SYNC) != 0 ? "the game asked for CPU sync but the shared block or its "
+                          "watcher could not be created -- refusing it, the game will disable the feed"
+                        : "shared D3D12 fences");
+            }
             static bool said_handoff = false;
             if (h.async_home != was_async || !said_handoff)
             {
@@ -3799,6 +3917,7 @@ static int Serve(DWORD game_pid)
             back.ngx_result = static_cast<uint32_t>(rf);
             if (sr_unavailable)   back.flags |= FEED_ACK_SR_UNAVAILABLE;
             else if (ok && want_sr) { back.flags |= FEED_ACK_SR_ACTIVE; back.sr_quality = static_cast<uint32_t>(h.sr_quality); }
+            if (g_cpu_sync) back.flags |= FEED_ACK_CPU_SYNC;
             back.fence_in   = reinterpret_cast<uint64_t>(game_in);
             back.fence_out  = reinterpret_cast<uint64_t>(game_out);
             back.output_fmt = static_cast<uint32_t>(out_fmt);
@@ -3925,6 +4044,10 @@ static int Serve(DWORD game_pid)
             // (issue #15). A game whose GPU never reaches fm.n now surfaces three frames
             // later as BeginCommands' allocator-retire timeout, which fails the evaluate
             // and CPU-signals fence_out below -- the never-hang guarantee is unchanged.
+            // CPU sync (v13): the game only sends this message after its own GPU finished the
+            // input copies, so the message IS the in-fence signal. Signal ours to match, and the
+            // GPU wait below passes straight through.
+            if (g_cpu_sync) h.fence_in->Signal(fm.n);
             h.queue->Wait(h.fence_in, fm.n);
 
             bool done = false;
@@ -4104,6 +4227,7 @@ static int Serve(DWORD game_pid)
     CloseHandle(ev_tag);
     if (!g_device_removed) WaitFenceValue(h.fence, h.fence_value, 2000);   // nothing to wait for on a dead device
     if (h.fence_out != nullptr) h.fence_out->Signal(UINT64_MAX);
+    SyncStop();   // and every CPU-side wait of a CPU-sync client
     Log("[host] pending game fence waits released; exiting%s", g_device_removed ? " (device removed)" : "");
     return g_device_removed ? 3 : 0;
 }
@@ -4123,8 +4247,12 @@ static void ShutdownDisguise()
     }
     auto rel = [](IUnknown *&p) { if (p != nullptr) { p->Release(); p = nullptr; } };
     rel(reinterpret_cast<IUnknown *&>(g_panel_list));  rel(reinterpret_cast<IUnknown *&>(g_panel_alloc));
-    rel(reinterpret_cast<IUnknown *&>(g_panel_fence)); rel(reinterpret_cast<IUnknown *&>(g_pump_list));
-    rel(reinterpret_cast<IUnknown *&>(g_pump_alloc));  rel(reinterpret_cast<IUnknown *&>(g_pump_fence));
+    rel(reinterpret_cast<IUnknown *&>(g_panel_fence)); rel(reinterpret_cast<IUnknown *&>(g_pump_fence));
+    for (UINT i = 0; i < kPumpRing; ++i)
+    {
+        rel(reinterpret_cast<IUnknown *&>(g_pump_list[i]));
+        rel(reinterpret_cast<IUnknown *&>(g_pump_alloc[i]));
+    }
     rel(reinterpret_cast<IUnknown *&>(g_banner));      rel(reinterpret_cast<IUnknown *&>(h.panel));
     rel(reinterpret_cast<IUnknown *&>(g_swap3));
     rel(reinterpret_cast<IUnknown *&>(h.swap));   // ReShade's runtime goes with it, and saves

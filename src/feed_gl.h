@@ -213,6 +213,7 @@ struct FeedGl
     // to find out, so a caller that drained it AGAIN for its log line always printed 0x0000.
     GLenum      import_err;     // 0 = the call raised nothing (an object name came back 0)
     const char *import_stage;   // the GL entry point that failed; never null after a failure
+    GLenum      import_handle_type;   // the handle type the last successful memory import used (0 = none yet)
 
     bool ok;
 };
@@ -502,18 +503,39 @@ static bool FeedGlImportImage(FeedGl *gl, HANDLE d3d12_res_handle, uint64_t size
     if (!gl->ok) return false;
     FeedGlDrainErrors(gl);
 
-    GLuint mem = 0;
-    gl->CreateMemoryObjectsEXT(1, &mem);
-    gl->import_stage = "glCreateMemoryObjectsEXT";
-    if (mem == 0) { gl->import_err = FeedGlDrainErrors(gl); return false; }
-
+    // On Windows the handle is what it says: a D3D12 resource. Under Wine/Proton the host's "D3D12"
+    // texture is a Vulkan allocation that vkd3d-proton exported, and Wine's GL refuses the
+    // D3D12_RESOURCE type outright (GL_INVALID_ENUM) -- so there the other types Wine may map onto
+    // the same memory are tried too. The type that worked is remembered and tried first next time.
+    static const struct { GLenum type; const char *stage; } kTypes[] = {
+        { GL_HANDLE_TYPE_D3D12_RESOURCE_EXT, "glImportMemoryWin32HandleEXT(D3D12_RESOURCE)" },
+        { GL_HANDLE_TYPE_OPAQUE_WIN32_EXT,   "glImportMemoryWin32HandleEXT(OPAQUE_WIN32)" },
+        { GL_HANDLE_TYPE_D3D11_IMAGE_EXT,    "glImportMemoryWin32HandleEXT(D3D11_IMAGE)" },
+    };
+    const int n_types = FeedGlWineVersion() != nullptr ? 3 : 1;
     const GLint dedicated = GL_TRUE;
-    gl->MemoryObjectParameterivEXT(mem, GL_DEDICATED_MEMORY_OBJECT_EXT, &dedicated);
-    gl->ImportMemoryWin32HandleEXT(mem, size, GL_HANDLE_TYPE_D3D12_RESOURCE_EXT, d3d12_res_handle);
-    gl->import_stage = "glImportMemoryWin32HandleEXT(D3D12_RESOURCE)";
-    if ((gl->import_err = FeedGlDrainErrors(gl)) != 0)
+    GLuint mem = 0;
+    GLenum first_err = GL_NO_ERROR;
+    for (int pass = 0; pass < 2 && mem == 0; ++pass)          // pass 0: the remembered type only
+        for (int t = 0; t < n_types && mem == 0; ++t)
+        {
+            const bool remembered = gl->import_handle_type == kTypes[t].type;
+            if ((pass == 0) != remembered) continue;
+            gl->CreateMemoryObjectsEXT(1, &mem);
+            gl->import_stage = "glCreateMemoryObjectsEXT";
+            if (mem == 0) { gl->import_err = FeedGlDrainErrors(gl); return false; }
+            gl->MemoryObjectParameterivEXT(mem, GL_DEDICATED_MEMORY_OBJECT_EXT, &dedicated);
+            gl->ImportMemoryWin32HandleEXT(mem, size, kTypes[t].type, d3d12_res_handle);
+            const GLenum e = FeedGlDrainErrors(gl);
+            if (e == GL_NO_ERROR) { gl->import_handle_type = kTypes[t].type; break; }
+            if (first_err == GL_NO_ERROR) { first_err = e; gl->import_stage = kTypes[t].stage; }
+            gl->DeleteMemoryObjectsEXT(1, &mem);
+            mem = 0;
+        }
+    if (mem == 0)
     {
-        gl->DeleteMemoryObjectsEXT(1, &mem);
+        gl->import_err = first_err;
+        if (n_types > 1) gl->import_stage = "glImportMemoryWin32HandleEXT (D3D12_RESOURCE, OPAQUE_WIN32 and D3D11_IMAGE all refused)";
         return false;
     }
 
